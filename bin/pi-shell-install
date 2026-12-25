@@ -1,0 +1,153 @@
+#!/bin/sh
+# pi-shell-install — idempotent installer for the pi-shell zsh integration.
+#
+# Adds (or replaces) a managed block between markers in
+# ${ZDOTDIR:-$HOME}/.zshrc. Never touches anything else.
+#
+# Usage:
+#   pi-shell-install install [--print]   add/replace the block (--print: stdout only)
+#   pi-shell-install uninstall           remove the block (idempotent, exit 0 if absent)
+#   pi-shell-install status              block present/absent + version
+#   pi-shell-install --print             same as install --print
+
+set -u
+
+PI_SHELL_INSTALL_VERSION="0.1.0"
+MARK_BEGIN="# >>> pi-shell >>>"
+MARK_END="# <<< pi-shell <<<"
+
+usage() {
+	cat <<'EOF'
+pi-shell-install — idempotent installer for the pi-shell zsh integration
+
+Usage:
+  pi-shell-install install [--print]   Add/replace the block in .zshrc
+  pi-shell-install uninstall           Remove the block (idempotent)
+  pi-shell-install status              Show installation state
+  pi-shell-install --print             Print the block (no file changes)
+
+The block only exports PATH and sources shells/zsh/pi-shell.zsh.
+Re-run `install` after moving this repository (paths are absolute).
+EOF
+}
+
+die() {
+	printf 'pi-shell-install: error: %s\n' "$1" >&2
+	exit 1
+}
+
+# Resolve the repo root from this script's location (bin/..), or PI_SHELL_HOME.
+resolve_repo() {
+	if [ -n "${PI_SHELL_HOME:-}" ]; then
+		repo=$PI_SHELL_HOME
+		return 0
+	fi
+	case $0 in
+	*/*) self_dir=$(dirname -- "$0") ;;
+	*)
+		self_dir=$(command -v -- "$0" 2>/dev/null | xargs -I{} dirname {} 2>/dev/null) || self_dir=""
+		;;
+	esac
+	[ -n "$self_dir" ] || die "cannot resolve script directory; set PI_SHELL_HOME"
+	repo=$(CDPATH= cd -- "$self_dir/.." 2>/dev/null && pwd) || die "cannot resolve repo root from $self_dir"
+}
+
+block_content() {
+	cat <<EOF
+$MARK_BEGIN
+# pi-shell $PI_SHELL_INSTALL_VERSION — managed block; edit via pi-shell-install only.
+export PATH="$repo/bin:\$PATH"
+[ -f "$repo/shells/zsh/pi-shell.zsh" ] && . "$repo/shells/zsh/pi-shell.zsh"
+$MARK_END
+EOF
+}
+
+target_zshrc() {
+	dir=${ZDOTDIR:-${HOME:-}}
+	[ -n "$dir" ] || die "neither ZDOTDIR nor HOME is set"
+	mkdir -p -- "$dir" 2>/dev/null || true
+	target=$dir/.zshrc
+}
+
+# Strip an existing managed block from $1 (the file), write result to $2.
+strip_block() {
+	awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
+		$0 == b { inblk = 1; next }
+		$0 == e { inblk = 0; next }
+		!inblk { print }
+	' "$1" >"$2"
+}
+
+do_install() {
+	target_zshrc
+	if ! command -v pi >/dev/null 2>&1; then
+		printf 'pi-shell-install: warning: pi not found on PATH; install pi for the integration to work.\n' >&2
+	fi
+	tmp=$(mktemp "${target}.XXXXXX") || die "cannot create temp file next to $target"
+	if [ -f "$target" ]; then
+		cp -p -- "$target" "$tmp" 2>/dev/null || true
+		strip_block "$target" "$tmp" || { rm -f "$tmp"; die "failed to rewrite $target"; }
+	else
+		: >"$tmp"
+	fi
+	block_content >>"$tmp"
+	mv -- "$tmp" "$target" || { rm -f "$tmp"; die "failed to move temp file into place"; }
+	printf 'pi-shell-install: installed block in %s\n' "$target"
+	printf 'pi-shell-install: open a new shell (or: exec zsh) to activate.\n'
+}
+
+do_uninstall() {
+	target_zshrc
+	if [ ! -f "$target" ]; then
+		printf 'pi-shell-install: nothing to do (%s does not exist)\n' "$target"
+		return 0
+	fi
+	if ! grep -qF "$MARK_BEGIN" "$target"; then
+		printf 'pi-shell-install: pi-shell block not found in %s\n' "$target"
+		return 0
+	fi
+	tmp=$(mktemp "${target}.XXXXXX") || die "cannot create temp file next to $target"
+	strip_block "$target" "$tmp" || { rm -f "$tmp"; die "failed to rewrite $target"; }
+	mv -- "$tmp" "$target" || { rm -f "$tmp"; die "failed to move temp file into place"; }
+	printf 'pi-shell-install: removed pi-shell block from %s\n' "$target"
+}
+
+do_status() {
+	target_zshrc
+	printf 'pi-shell-install %s\n' "$PI_SHELL_INSTALL_VERSION"
+	if [ -f "$target" ] && grep -qF "$MARK_BEGIN" "$target"; then
+		ver=$(grep -A1 -F "$MARK_BEGIN" "$target" | grep -oE 'pi-shell [0-9][0-9.]*' | head -1)
+		printf 'block: installed in %s (%s)\n' "$target" "${ver:-unknown version}"
+	else
+		printf 'block: not installed (target: %s)\n' "$target"
+	fi
+}
+
+resolve_repo
+
+case ${1:-help} in
+install)
+	if [ "${2:-}" = "--print" ]; then
+		block_content
+	else
+		do_install
+	fi
+	;;
+--print)
+	block_content
+	;;
+uninstall)
+	do_uninstall
+	;;
+status)
+	do_status
+	;;
+help | --help | -h)
+	usage
+	;;
+*)
+	printf 'pi-shell-install: unknown subcommand: %s\n\n' "$1" >&2
+	usage >&2
+	exit 2
+	;;
+esac
