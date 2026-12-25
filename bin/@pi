@@ -14,8 +14,6 @@
 
 set -u
 
-PI_SHELL_BIN_VERSION="0.1.0"
-
 # One-shot stderr warning helper (used at most once per invocation).
 _warned=0
 warn() {
