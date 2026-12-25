@@ -253,6 +253,34 @@ _pi-shell-record-broken() {
 	export PI_SHELL_HISTORY_ENABLED
 }
 
+# Append one JSONL history entry + retention purge. Usage:
+#   _pi-shell-write-history <file> <ts> <esc_cwd> <rc> <esc_cmd>
+# Keeps at most PI_SHELL_HISTORY_MAX_ENTRIES (default 2000) via tail -n.
+# Returns 0 on success, 1 if the append failed.
+_pi-shell-write-history() {
+	local file=$1 ts=$2 esc_cwd=$3 rc=$4 esc_cmd=$5
+	local tmp max n
+
+	printf '{"ts":"%s","cwd":"%s","exit":%s,"cmd":"%s"}\n' \
+		"$ts" "$esc_cwd" "$rc" "$esc_cmd" >>"$file" || return 1
+	chmod 600 "$file" 2>/dev/null
+
+	# Retention purge: keep at most PI_SHELL_HISTORY_MAX_ENTRIES (default 2000).
+	max=${PI_SHELL_HISTORY_MAX_ENTRIES:-2000}
+	n=$(wc -l <"$file" 2>/dev/null)
+	n=${n//[^0-9]/}
+	if [[ -n $n ]] && (( n > max )); then
+		tmp="$file.tmp.$$"
+		if tail -n "$max" "$file" >"$tmp" 2>/dev/null; then
+			chmod 600 "$tmp" 2>/dev/null
+			mv "$tmp" "$file"
+		else
+			rm -f "$tmp"
+		fi
+	fi
+	return 0
+}
+
 # Append one history entry. Usage: _pi-shell-record <exit-code> <command>
 # No-op unless PI_SHELL_HISTORY_ENABLED=1. Pure-ish: no prompts, no pi calls.
 # On a persistent failure (unwritable state dir, no session id) it disables
@@ -266,7 +294,7 @@ _pi-shell-record() {
 	(*[!0-9]* | '') rc=0 ;;
 	esac
 
-	local dir sid esc_cmd esc_cwd ts file tmp max n
+	local dir sid esc_cmd esc_cwd ts file tmp
 	if ! dir=$(_pi-shell-state-dir); then
 		_pi-shell-record-broken "cannot create state dir"
 		return 1
@@ -290,25 +318,9 @@ _pi-shell-record() {
 	esc_cwd=$(_pi-shell-json-escape "$PWD")
 	file="$dir/history/$sid.jsonl"
 
-	printf '{"ts":"%s","cwd":"%s","exit":%s,"cmd":"%s"}\n' \
-		"$ts" "$esc_cwd" "$rc" "$esc_cmd" >>"$file" || {
+	if ! _pi-shell-write-history "$file" "$ts" "$esc_cwd" "$rc" "$esc_cmd"; then
 		_pi-shell-record-broken "cannot write $file"
 		return 1
-	}
-	chmod 600 "$file" 2>/dev/null
-
-	# Retention purge: keep at most PI_SHELL_HISTORY_MAX_ENTRIES (default 2000).
-	max=${PI_SHELL_HISTORY_MAX_ENTRIES:-2000}
-	n=$(wc -l <"$file" 2>/dev/null)
-	n=${n//[^0-9]/}
-	if [[ -n $n ]] && (( n > max )); then
-		tmp="$file.tmp.$$"
-		if tail -n "$max" "$file" >"$tmp" 2>/dev/null; then
-			chmod 600 "$tmp" 2>/dev/null
-			mv "$tmp" "$file"
-		else
-			rm -f "$tmp"
-		fi
 	fi
 
 	# Session metadata, atomic tmp+mv.
