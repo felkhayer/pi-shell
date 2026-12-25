@@ -84,10 +84,19 @@ compute_session_id() {
 	/dev/*) _tty_base=$(sanitize "$(basename -- "$_tty_raw")") ;;
 	esac
 
+	# Shell PID: the zsh integration exports PI_SHELL_SHELL_PID (the $$ of the
+	# interactive shell — stable across zsh subshells, unlike getppid() seen
+	# by this process when called through $()). Otherwise fall back to our
+	# own PPID: the parent shell when @pi is invoked directly from a prompt.
+	_shell_pid=${PI_SHELL_SHELL_PID:-}
+	case "$_shell_pid" in
+	'' | *[!0-9]*) _shell_pid=$PPID ;;
+	esac
+
 	_boot=$(boot_salt)
 	_sid=""
 	if [ -n "$_tty_base" ]; then
-		_sid="${_tty_base}-${PPID}"
+		_sid="${_tty_base}-${_shell_pid}"
 		if [ -n "$_boot" ]; then
 			_sid="${_sid}-${_boot}"
 		fi
@@ -95,7 +104,7 @@ compute_session_id() {
 
 	# Final sanitization check: must start and end with an alphanumeric.
 	if ! printf '%s' "$_sid" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$'; then
-		_sid="pi-${PPID}-$$"
+		_sid="pi-${_shell_pid}-$(( ${RANDOM:-$$} ))"
 		warn "could not derive a tty-based session id; using fallback $_sid"
 	fi
 	printf '%s' "$_sid"
