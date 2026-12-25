@@ -99,6 +99,31 @@ _pi-shell-session-id() {
 	print -r -- "$id"
 }
 
+# Capture the session id via a DIRECT fork (temp file + $(<file)) so the cache
+# lands in the CALLING shell — a $() subshell would lose the export. Used by
+# _pi-shell-record (called from the precmd hook, i.e. the main shell) and by
+# the interactive eager init.
+_pi-shell-cache-session-id() {
+	[[ -n ${PI_SHELL_SESSION_ID:-} ]] && return 0
+	local bin tmp id
+	bin=${commands[@pi]:-}
+	[[ -n $bin ]] || bin=$PI_SHELL_HOME/bin/@pi
+	if [[ ! -x $bin ]]; then
+		print -u2 "pi-shell: error: @pi binary not found (searched PATH and $PI_SHELL_HOME/bin)"
+		return 1
+	fi
+	tmp=$(mktemp "${TMPDIR:-/tmp}/pi-shell-sid.XXXXXX") || return 1
+	if ! "$bin" --session-id >"$tmp" 2>/dev/null; then
+		rm -f "$tmp"
+		return 1
+	fi
+	id=$(<"$tmp")
+	rm -f "$tmp"
+	[[ -n $id ]] || return 1
+	export PI_SHELL_SESSION_ID=$id
+	return 0
+}
+
 # ----------------------------------------------------------------- redaction --
 
 # Built-in redaction rules (sed -E, '#' delimiter — no rule contains '#').
@@ -227,7 +252,12 @@ _pi-shell-record() {
 
 	local dir sid esc_cmd esc_cwd ts file tmp max n
 	dir=$(_pi-shell-state-dir) || return 1
-	sid=$(_pi-shell-session-id) || return 1
+	# Resolve (and cache in THIS shell) the session id.
+	if [[ -z ${PI_SHELL_SESSION_ID:-} ]]; then
+		_pi-shell-cache-session-id || true
+	fi
+	sid=${PI_SHELL_SESSION_ID:-}
+	[[ -n $sid ]] || return 1
 
 	if ! esc_cmd=$(_pi-shell-json-escape "$(printf '%s' "$cmd" | _pi-shell-redact)"); then
 		print -u2 "pi-shell: warning: redaction failed; command not recorded"
@@ -299,25 +329,9 @@ _pi-shell-precmd() {
 
 # Register hooks ONLY in interactive shells (tests source in non-interactive).
 if [[ -o interactive ]]; then
-	# Establish the session-id cache once per shell: a DIRECT fork (output via
-	# temp file, $(<file) to read it back) so @pi's parent is this shell and
-	# the export lands in the main shell. Best-effort and silent; the lazy
-	# path in _pi-shell-session-id remains the fallback.
-	_pi-shell-init-session() {
-		local bin tmp id
-		bin=${commands[@pi]:-$PI_SHELL_HOME/bin/@pi}
-		[[ -x $bin ]] || return 1
-		tmp=$(mktemp "${TMPDIR:-/tmp}/pi-shell-sid.XXXXXX") || return 1
-		if ! "$bin" --session-id >"$tmp" 2>/dev/null; then
-			rm -f "$tmp"
-			return 1
-		fi
-		id=$(<"$tmp")
-		rm -f "$tmp"
-		[[ -n $id ]] || return 1
-		export PI_SHELL_SESSION_ID=$id
-	}
-	_pi-shell-init-session
+	# Establish the session-id cache once per shell (best-effort, silent; the
+	# lazy path in _pi-shell-session-id remains the fallback).
+	_pi-shell-cache-session-id 2>/dev/null || true
 
 	autoload -Uz add-zsh-hook
 	add-zsh-hook preexec _pi-shell-preexec

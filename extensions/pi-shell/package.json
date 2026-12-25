@@ -1,0 +1,8 @@
+{
+	"name": "pi-shell",
+	"version": "0.1.0",
+	"description": "Terminal integration for pi: shell history context tool, --pi-shell-context flag, /term-setup command.",
+	"pi": {
+		"extensions": ["./index.ts"]
+	}
+}
