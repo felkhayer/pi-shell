@@ -312,6 +312,46 @@ pi-shell bogus-subcommand 2>/dev/null
 [[ $? == 2 ]] || fail "unknown subcommand should exit 2"
 ZSH
 
+zcheck hook-flow <<'ZSH'
+fail() { print -u2 "FAIL: $*"; exit 1 }
+source "$PI_SHELL_TEST_SCRIPT"
+# Simulate the interactive hook flow (harness is non-interactive: no real
+# precmd/preexec fire — call the thin hook envelopes directly).
+pi-shell history on 2>/dev/null
+_pi-shell-preexec "ls -la && echo done"
+_pi-shell-precmd
+sid=$PI_SHELL_SESSION_ID
+[[ -n $sid ]] || fail "no session id after record"
+file=$(_pi-shell-state-dir)/history/$sid.jsonl
+[[ -f $file ]] || fail "hook flow did not record"
+grep -q 'ls -la' "$file" || fail "hook flow recorded wrong cmd"
+[[ -z ${PI_SHELL__PENDING_CMD+set} || -z $PI_SHELL__PENDING_CMD ]] || fail "pending cmd not cleared"
+# preexec $2 fallback
+_pi-shell-preexec "" "fallback-cmd-77"
+_pi-shell-precmd
+tail -1 "$file" | grep -q 'fallback-cmd-77' || fail "preexec \$2 fallback broken"
+# empty command (first prompt) => no-op
+n_before=$(wc -l <"$file" | tr -d ' ')
+_pi-shell-precmd
+n_after=$(wc -l <"$file" | tr -d ' ')
+[[ $n_before == "$n_after" ]] || fail "empty cmd wrote a line"
+ZSH
+
+zcheck record-broken-latch <<'ZSH'
+fail() { print -u2 "FAIL: $*"; exit 1 }
+source "$PI_SHELL_TEST_SCRIPT"
+export PI_SHELL_HISTORY_ENABLED=1
+export PI_SHELL_STATE_DIR=/proc/definitely-not-writable/pi-shell
+errfile="$PI_SHELL_TEST_SANDBOX/broken.err"
+_pi-shell-record 0 "test-cmd" 2>"$errfile" || true
+_pi-shell-record 0 "test-cmd-2" 2>>"$errfile" || true
+warns=$(grep -c 'warning' "$errfile" 2>/dev/null || true)
+[[ $warns == 1 ]] || fail "expected exactly 1 warning, got ${warns:-0}"
+[[ ${PI_SHELL_HISTORY_ENABLED} == 0 ]] || fail "history not disabled after persistent failure"
+pi-shell history on 2>/dev/null
+[[ -z ${PI_SHELL__RECORD_BROKEN+set} ]] || fail "latch not reset by history on"
+ZSH
+
 zcheck ask-delegation <<'ZSH'
 fail() { print -u2 "FAIL: $*"; exit 1 }
 source "$PI_SHELL_TEST_SCRIPT"

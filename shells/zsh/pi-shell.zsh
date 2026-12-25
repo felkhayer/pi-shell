@@ -50,13 +50,13 @@ _pi-shell-default-state-dir() {
 }
 
 # Resolve (and best-effort create, umask 077) the state dir; prints the path.
+# Silent on mkdir failure — callers (_pi-shell-record) warn once and disable
+# via _pi-shell-record-broken, so the precmd hook never spams.
 _pi-shell-state-dir() {
 	local dir
 	dir=$(_pi-shell-default-state-dir)
 	if [[ ! -d $dir ]]; then
-		if ! ( umask 077; mkdir -p "$dir/history" "$dir/sessions" ) 2>/dev/null; then
-			print -u2 "pi-shell: warning: could not create state dir $dir"
-		fi
+		( umask 077; mkdir -p "$dir/history" "$dir/sessions" ) 2>/dev/null || true
 	else
 		chmod 700 "$dir" 2>/dev/null
 		chmod 700 "$dir/history" "$dir/sessions" 2>/dev/null
@@ -240,24 +240,46 @@ _pi-shell-json-unescape() {
 
 # ------------------------------------------------------------------- record --
 
+# Mark history recording as broken for this shell: warn ONCE and disable, so
+# the precmd hook never spams on every prompt. `pi-shell history on` resets.
+_pi-shell-record-broken() {
+	if [[ -z ${PI_SHELL__RECORD_BROKEN:-} ]]; then
+		PI_SHELL__RECORD_BROKEN=1
+		export PI_SHELL__RECORD_BROKEN
+		print -u2 "pi-shell: warning: history recording disabled for this shell ($1)."
+		print -u2 "pi-shell:        re-enable with: pi-shell history on"
+	fi
+	PI_SHELL_HISTORY_ENABLED=0
+	export PI_SHELL_HISTORY_ENABLED
+}
+
 # Append one history entry. Usage: _pi-shell-record <exit-code> <command>
 # No-op unless PI_SHELL_HISTORY_ENABLED=1. Pure-ish: no prompts, no pi calls.
+# On a persistent failure (unwritable state dir, no session id) it disables
+# recording for this shell and warns ONCE, so the precmd hook never spams.
 _pi-shell-record() {
 	local rc=${1:-0} cmd=${2:-}
 	[[ ${PI_SHELL_HISTORY_ENABLED:-0} == 1 ]] || return 0
+	[[ -n ${PI_SHELL__RECORD_BROKEN:-} ]] && return 0
 	[[ -n $cmd ]] || return 0
 	case $rc in
 	(*[!0-9]* | '') rc=0 ;;
 	esac
 
 	local dir sid esc_cmd esc_cwd ts file tmp max n
-	dir=$(_pi-shell-state-dir) || return 1
+	if ! dir=$(_pi-shell-state-dir); then
+		_pi-shell-record-broken "cannot create state dir"
+		return 1
+	fi
 	# Resolve (and cache in THIS shell) the session id.
 	if [[ -z ${PI_SHELL_SESSION_ID:-} ]]; then
 		_pi-shell-cache-session-id || true
 	fi
 	sid=${PI_SHELL_SESSION_ID:-}
-	[[ -n $sid ]] || return 1
+	if [[ -z $sid ]]; then
+		_pi-shell-record-broken "no session id"
+		return 1
+	fi
 
 	if ! esc_cmd=$(_pi-shell-json-escape "$(printf '%s' "$cmd" | _pi-shell-redact)"); then
 		print -u2 "pi-shell: warning: redaction failed; command not recorded"
@@ -269,7 +291,10 @@ _pi-shell-record() {
 	file="$dir/history/$sid.jsonl"
 
 	printf '{"ts":"%s","cwd":"%s","exit":%s,"cmd":"%s"}\n' \
-		"$ts" "$esc_cwd" "$rc" "$esc_cmd" >>"$file" || return 1
+		"$ts" "$esc_cwd" "$rc" "$esc_cmd" >>"$file" || {
+		_pi-shell-record-broken "cannot write $file"
+		return 1
+	}
 	chmod 600 "$file" 2>/dev/null
 
 	# Retention purge: keep at most PI_SHELL_HISTORY_MAX_ENTRIES (default 2000).
@@ -505,6 +530,7 @@ pi-shell() {
 			print -u2 "pi-shell: pi session files themselves are never redacted. Disable: pi-shell history off"
 			PI_SHELL_HISTORY_ENABLED=1
 			export PI_SHELL_HISTORY_ENABLED
+			unset PI_SHELL__RECORD_BROKEN
 			print -r -- "pi-shell: history recording enabled for this shell."
 			;;
 		off)
