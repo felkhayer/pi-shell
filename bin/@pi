@@ -1,0 +1,251 @@
+#!/bin/sh
+# @pi — ask pi from any shell (zsh, bash, fish, ...) with zero shell magic.
+#
+# POSIX sh. Resolves the pi binary, computes a stable per-shell session id
+# (tty + shell PPID + boot salt), exports the pi-shell contract env, then
+# execs pi in print mode:
+#
+#   "$PI_BIN" --session-id "$sid" [--name "$name"] [--pi-shell-context] -p -- "$prompt"
+#
+# The `--` is mandatory (a prompt may start with `-`) and stdin is neutralized
+# (</dev/null): print-mode stdout belongs to pi.
+#
+# Usage: @pi [-n|--name NAME] [--fresh] [--session-id] [-h|--help] [-- PROMPT...]
+
+set -u
+
+PI_SHELL_BIN_VERSION="0.1.0"
+
+# One-shot stderr warning helper (used at most once per invocation).
+_warned=0
+warn() {
+	if [ "$_warned" -eq 0 ]; then
+		printf 'pi-shell: warning: %s\n' "$1" >&2
+		_warned=1
+	fi
+}
+
+usage() {
+	cat <<'EOF'
+@pi — ask pi from your shell
+
+Usage:
+  @pi [options] [-- PROMPT...]
+  @pi "your question"
+
+Options:
+  -n, --name NAME    Session display name (stored as pi-NAME)
+      --fresh        In-memory session (--no-session); never resumes a pi session
+      --session-id   Print the computed session id and exit (no pi invocation)
+  -h, --help         Show this help and exit
+
+Environment:
+  PI_SHELL_PI_BIN       Path/name of the pi binary (default: pi on PATH)
+  PI_SHELL_CONTEXT=1    Inject terminal history context (--pi-shell-context);
+                        requires the pi-shell extension to be installed
+  PI_SHELL_SESSION_NAME Default session display name (when -n is not given)
+  PI_SHELL_STATE_DIR    State directory (default: ${XDG_STATE_HOME:-$HOME/.local/state}/pi-shell)
+
+Notes:
+  - A prompt token starting with @file is included by pi (@path feature).
+  - The session id is derived from the tty, the parent shell PID and the
+    boot salt: one pi session per terminal shell, gone after a reboot.
+  - Exit code of pi is propagated as-is.
+EOF
+}
+
+# ---------------------------------------------------------------- session id
+
+# Boot salt: macOS kern.bootuuid or Linux boot_id, first 8 alnum chars.
+# Non-fatal: an empty salt simply shortens the session id.
+boot_salt() {
+	_boot=""
+	if command -v sysctl >/dev/null 2>&1; then
+		_boot=$(sysctl -n kern.bootuuid 2>/dev/null)
+	fi
+	if [ -z "$_boot" ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+		_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+	fi
+	printf '%s' "$_boot" | tr -cd 'A-Za-z0-9' | cut -c1-8
+}
+
+# Keep [A-Za-z0-9._-], replace everything else with '-', strip trailing dashes.
+sanitize() {
+	printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | sed 's/-*$//'
+}
+
+# Compute the session id on stdout: <sanitized-tty>-<PPID>[-<boot8>].
+# Falls back to pi-<PPID>-<pid> (with a single stderr warning) when no sane
+# id can be derived. Never fails.
+compute_session_id() {
+	_tty_raw=$(tty 2>/dev/null)
+	_tty_base=""
+	case "$_tty_raw" in
+	/dev/*) _tty_base=$(sanitize "$(basename -- "$_tty_raw")") ;;
+	esac
+
+	_boot=$(boot_salt)
+	_sid=""
+	if [ -n "$_tty_base" ]; then
+		_sid="${_tty_base}-${PPID}"
+		if [ -n "$_boot" ]; then
+			_sid="${_sid}-${_boot}"
+		fi
+	fi
+
+	# Final sanitization check: must start and end with an alphanumeric.
+	if ! printf '%s' "$_sid" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$'; then
+		_sid="pi-${PPID}-$$"
+		warn "could not derive a tty-based session id; using fallback $_sid"
+	fi
+	printf '%s' "$_sid"
+}
+
+# ------------------------------------------------------------ state dir
+
+# Best-effort, non-fatal: state dir with 0700/0600-friendly creation.
+ensure_state_dir() {
+	if [ -z "${XDG_STATE_HOME:-}" ] && [ -z "${HOME:-}" ]; then
+		return 0
+	fi
+	(
+		umask 077
+		mkdir -p "$_state_dir/history" "$_state_dir/sessions" 2>/dev/null
+		chmod 700 "$_state_dir" "$_state_dir/history" "$_state_dir/sessions" 2>/dev/null
+	) || true
+}
+
+# ---------------------------------------------------------------- arg parsing
+
+name=""
+fresh=0
+print_sid=0
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--)
+		shift
+		break
+		;;
+	-n | --name)
+		shift
+		if [ $# -eq 0 ]; then
+			printf 'pi-shell: error: %s requires a value\n' "--name" >&2
+			exit 2
+		fi
+		_sname=$(sanitize "$1")
+		if [ -z "$_sname" ]; then
+			printf 'pi-shell: error: empty session name\n' >&2
+			exit 2
+		fi
+		name="pi-${_sname}"
+		shift
+		;;
+	--fresh)
+		fresh=1
+		shift
+		;;
+	--session-id)
+		print_sid=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+# Remaining arguments form the prompt (joined with spaces).
+prompt=""
+for _a in "$@"; do
+	if [ -z "$prompt" ]; then
+		prompt=$_a
+	else
+		prompt="$prompt $_a"
+	fi
+done
+
+if [ "$print_sid" -eq 1 ]; then
+	compute_session_id
+	printf '\n'
+	exit 0
+fi
+
+if [ -z "$prompt" ]; then
+	printf 'pi-shell: error: no prompt given\n\n' >&2
+	usage >&2
+	exit 2
+fi
+
+# ------------------------------------------------------------ pi invocation
+
+if [ -n "${PI_SHELL_PI_BIN:-}" ]; then
+	PI_BIN=$PI_SHELL_PI_BIN
+else
+	PI_BIN=$(command -v pi 2>/dev/null || true)
+fi
+
+if [ -z "$PI_BIN" ]; then
+	printf 'pi-shell: error: pi binary not found (install pi, or set PI_SHELL_PI_BIN)\n' >&2
+	exit 127
+fi
+case "$PI_BIN" in
+*/*)
+	if [ ! -x "$PI_BIN" ]; then
+		printf 'pi-shell: error: PI_SHELL_PI_BIN is not executable: %s\n' "$PI_BIN" >&2
+		exit 127
+	fi
+	;;
+*)
+	if ! command -v "$PI_BIN" >/dev/null 2>&1; then
+		printf 'pi-shell: error: pi binary not found on PATH: %s\n' "$PI_BIN" >&2
+		exit 127
+	fi
+	;;
+esac
+
+sid=$(compute_session_id)
+
+_state_dir="${PI_SHELL_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/pi-shell}"
+ensure_state_dir
+
+# Honor a pre-set session name (e.g. exported by the zsh integration).
+if [ -z "$name" ] && [ -n "${PI_SHELL_SESSION_NAME:-}" ]; then
+	name=$PI_SHELL_SESSION_NAME
+fi
+
+# Contract env, shell -> pi.
+PI_SHELL_INTEGRATION=1
+PI_SHELL_SESSION_ID=$sid
+PI_SHELL_SESSION_NAME=$name
+PI_SHELL_STATE_DIR=$_state_dir
+# BSD `tty` prints "not a tty" on stdout when there is no terminal; only
+# accept a real /dev/... path.
+_tty_out=$(tty 2>/dev/null || true)
+case "$_tty_out" in
+/dev/*) PI_SHELL_TTY=$_tty_out ;;
+*) PI_SHELL_TTY="" ;;
+esac
+PI_SHELL_CWD=$(pwd)
+export PI_SHELL_INTEGRATION PI_SHELL_SESSION_ID PI_SHELL_SESSION_NAME
+export PI_SHELL_STATE_DIR PI_SHELL_TTY PI_SHELL_CWD
+
+# Build the final argv. --fresh drops the session id entirely (in-memory);
+# PI_SHELL_CONTEXT=1 asks the extension to inject terminal history.
+set -- "$PI_BIN"
+if [ "$fresh" -ne 1 ]; then
+	set -- "$@" --session-id "$sid"
+fi
+if [ -n "$name" ]; then
+	set -- "$@" --name "$name"
+fi
+if [ "${PI_SHELL_CONTEXT:-0}" = "1" ]; then
+	set -- "$@" --pi-shell-context
+fi
+set -- "$@" -p -- "$prompt"
+
+exec "$@" </dev/null
