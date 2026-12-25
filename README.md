@@ -181,6 +181,11 @@ L'id de session vaut `san(tty)-<pid du shell>-<boot-salt 8>` (ex.
 - Les hooks precmd/preexec ne sont pas testés en conditions interactives réelles
   par le harness (non-interactif) : les fonctions sont testées directement, les
   hooks sont des enveloppes minces (voir *Limites* du plan, acceptées en v1).
+- **Parser pi 1.11.0** : un flag enregistré placé juste avant un prompt en
+  avalle la valeur (`pi --pi-shell-context "prompt"` → le prompt devient la
+  valeur du flag, exécution vide). Utilisez `pi -p --pi-shell-context -- "prompt"`
+  (le `--` protège le prompt). `@pi` génère toujours un ordre sûr
+  (flag avant `-p`, prompt après `--`).
 
 ## Désactivation
 
@@ -230,7 +235,7 @@ Suites sandboxées (chaque suite crée son `mktemp -d` ; HOME/ZDOTDIR/
 | **T1** installer | install ×2 ⇒ 1 block, chemins absolus valides, source fonctionnel ; uninstall ⇒ zshrc identique octet pour octet ; uninstall ×2 ⇒ exit 0 ; `--print` sans effet de bord ; `status` |
 | **T2** zsh | sourcing non-interactif + double-source no-op ; `_pi-shell-json-escape` (JSON valide via node, contrôles stripés) ; `_pi-shell-redact` (chaque motif v1 masqué, pas de faux-positif grossier sur `ls -la`, regex utilisateur + regex invalide) ; `_pi-shell-record` (on/off, champs ts/cwd/exit/cmd, multiligne, quoting, purge rétention, permissions 700/600) ; `@pi --session-id` stable + sans warning sous pty, fallback à un warning sans tty ; dispatcher complet |
 | **T3** binaire `@pi` | stub `pi` journalise argv+env : contrat `--session-id <id> … -p -- "<prompt>"`, env contrat, stdin neutralisé, `-n`/`--name` sanitisé, `--fresh` ⇒ `--no-session`, `--` et prompt débutant par `-`, `@fichier` verbatim, `PI_SHELL_CONTEXT=1`, propagation du code de sortie, erreurs (pi absent, `-n` sans valeur, pas de prompt) |
-| **T4** extension | `pi -e extensions/pi-shell --help` contient `--pi-shell-context` (chargement propre) ; sonde `test/fixtures/probe.ts` sur fixture JSONL (16 checks : parse, filtre cwd, limite, corruption tolérée, garde anti-traversal) ; **smoke modèle** : `pi -e … -p --no-session` — **SKIP propre** si `pi auth check` n'est pas `ready` (gate `--model <defaultModel>`, contournable via `PI_SHELL_SMOKE_MODEL` / `PI_SHELL_SKIP_MODEL_SMOKE=1`) |
+| **T4** extension | `pi -e extensions/pi-shell --help` contient `--pi-shell-context` (chargement propre) ; sonde `test/fixtures/probe.ts` sur fixture JSONL (16 checks : parse, filtre cwd, limite, corruption tolérée, garde anti-traversal) ; **smoke modèle** : `pi -e … -p --no-session` + **test d'injection déterministe** (`--pi-shell-context` + fixture → message `pi-shell/context` vérifié dans le fichier de session sandboxé via `--session-dir`) — les deux **SKIP proprement** si `pi auth check` n'est pas `ready` (gate `--model <defaultModel>`, contournable via `PI_SHELL_SMOKE_MODEL` / `PI_SHELL_SKIP_MODEL_SMOKE=1`) |
 | **T5** | checklist E2E manuelle ci-dessous |
 
 Le harness `zsh -f` ne déclenche ni precmd ni preexec ni zle : T2 teste donc les

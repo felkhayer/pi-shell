@@ -87,6 +87,30 @@ elif [ -n "$smoke_model" ] && HOME="$real_home" pi auth check --model "$smoke_mo
 		rc=$?
 		ts_bad "model smoke: pi exited $rc ($(head -c 200 "$SANDBOX/smoke-err"))"
 	fi
+
+	# Deterministic injection test: with --pi-shell-context + an integrated
+	# fixture, the pi-shell/context message must land in the session file.
+	# Sessions are sandboxed via --session-dir; the tiny model turn is
+	# incidental (the assertion reads the file, not the reply).
+	# NB: the flag must precede `-p --` (pi 1.11.0's parser lets an unknown
+	# flag swallow the next non-flag argument) — this is the order @pi emits.
+	inj_fixture="$SANDBOX/inj-state"
+	mkdir -p "$inj_fixture/history"
+	cat >"$inj_fixture/history/inj-sess.jsonl" <<JSONL
+{"ts":"2025-01-01T00:00:00Z","cwd":"$PWD","exit":0,"cmd":"echo pi-shell-injection-canary-42"}
+JSONL
+	if HOME="$real_home" PI_SHELL_STATE_DIR="$inj_fixture" PI_SHELL_SESSION_ID="inj-sess" \
+		PI_SHELL_INTEGRATION=1 \
+		pi -e "$ext" --session-dir "$SANDBOX/sessions" --session-id "inj-run" \
+		-p --pi-shell-context -- "OK" >"$SANDBOX/inj-out" 2>"$SANDBOX/inj-err"; then
+		if grep -rq 'pi-shell-injection-canary-42' "$SANDBOX/sessions" 2>/dev/null; then
+			ts_ok "injection: --pi-shell-context context message persisted in session"
+		else
+			ts_bad "injection: canary missing from session file"
+		fi
+	else
+		ts_bad "injection: pi run failed ($(head -c 200 "$SANDBOX/inj-err"))"
+	fi
 else
 	ts_skip "model smoke (no ready credentials: pi auth check --model ${smoke_model:-<none>})"
 fi
