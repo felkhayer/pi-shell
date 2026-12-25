@@ -33,6 +33,9 @@ Usage:
 
 Options:
   -n, --name NAME    Session display name (stored as pi-NAME)
+  -m, --model MODEL  Model reference for this invocation only, pi syntax:
+                     NAME or provider/NAME[:effort] (e.g. local:off).
+                     Does not affect plain pi sessions.
       --fresh        In-memory session (--no-session); never resumes a pi session
       --session-id   Print the computed session id and exit (no pi invocation)
   -h, --help         Show this help and exit
@@ -41,10 +44,15 @@ Environment:
   PI_SHELL_PI_BIN       Path/name of the pi binary (default: pi on PATH)
   PI_SHELL_CONTEXT=1    Inject terminal history context (--pi-shell-context);
                         requires the pi-shell extension to be installed
+  PI_SHELL_MODEL        Default model reference for @pi invocations (same syntax
+                        as -m); -m wins. Ignored by plain pi, so interactive
+                        sessions keep their configured default model.
   PI_SHELL_SESSION_NAME Default session display name (when -n is not given)
   PI_SHELL_STATE_DIR    State directory (default: ${XDG_STATE_HOME:-$HOME/.local/state}/pi-shell)
 
 Notes:
+  - Use case: PI_SHELL_MODEL=local:off gives instant answers from a local
+    model for @pi, without touching the default model of interactive pi.
   - A prompt token starting with @file is included by pi (@path feature).
   - The session id is derived from the tty, the parent shell PID and the
     boot salt: one pi session per terminal shell, gone after a reboot.
@@ -72,6 +80,23 @@ sanitize() {
 	printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | sed 's/-*$//'
 }
 
+# Accept only plausible terminal device paths. In particular, a fake tty
+# returning /dev/, /dev// or /dev/null must not become a session identity.
+_tty_sane() {
+	case $1 in
+	/dev/*) ;;
+	*) return 1 ;;
+	esac
+	case $1 in
+	*/|*/./*|*/../*) return 1 ;;
+	esac
+	_tty_sane_name=$(basename -- "$1")
+	case $_tty_sane_name in
+	dev | null | . | ..) return 1 ;;
+	esac
+	return 0
+}
+
 # Compute the session id on stdout: <sanitized-tty>-<shell-pid>[-<boot8>].
 # Fallbacks (no sane tty id): pi-<shell-pid> when the shell exported
 # PI_SHELL_SHELL_PID (stable), else pi-<shell-pid>-<RANDOM-ish> with a single
@@ -79,9 +104,9 @@ sanitize() {
 compute_session_id() {
 	_tty_raw=$(tty 2>/dev/null)
 	_tty_base=""
-	case "$_tty_raw" in
-	/dev/*) _tty_base=$(sanitize "$(basename -- "$_tty_raw")") ;;
-	esac
+	if _tty_sane "$_tty_raw"; then
+		_tty_base=$(sanitize "$(basename -- "$_tty_raw")")
+	fi
 
 	# Shell PID: the zsh integration exports PI_SHELL_SHELL_PID (the $$ of the
 	# interactive shell — stable across zsh subshells, unlike getppid() seen
@@ -126,7 +151,13 @@ ensure_state_dir() {
 	fi
 	(
 		umask 077
+		if [ -L "$_state_dir" ] || [ -L "$_state_dir/history" ] || [ -L "$_state_dir/sessions" ]; then
+			exit 0
+		fi
 		mkdir -p "$_state_dir/history" "$_state_dir/sessions" 2>/dev/null
+		if [ -L "$_state_dir" ] || [ -L "$_state_dir/history" ] || [ -L "$_state_dir/sessions" ]; then
+			exit 0
+		fi
 		chmod 700 "$_state_dir" "$_state_dir/history" "$_state_dir/sessions" 2>/dev/null
 	) || true
 }
@@ -134,6 +165,7 @@ ensure_state_dir() {
 # ---------------------------------------------------------------- arg parsing
 
 name=""
+model=""
 fresh=0
 print_sid=0
 
@@ -157,6 +189,21 @@ while [ $# -gt 0 ]; do
 		name="pi-${_sname}"
 		shift
 		;;
+	-m | --model)
+		shift
+		if [ $# -eq 0 ]; then
+			printf 'pi-shell: error: %s requires a value\n' "--model" >&2
+			exit 2
+		fi
+		case $1 in
+		'' | -* | *[!A-Za-z0-9._/:@-]*)
+			printf 'pi-shell: error: invalid model reference: %s\n' "$1" >&2
+			exit 2
+			;;
+		esac
+		model=$1
+		shift
+		;;
 	--fresh)
 		fresh=1
 		shift
@@ -177,12 +224,16 @@ done
 
 # Remaining arguments form the prompt (joined with spaces).
 prompt=""
+prompt_set=0
+prompt_nonempty=0
 for _a in "$@"; do
-	if [ -z "$prompt" ]; then
+	if [ "$prompt_set" -eq 0 ]; then
 		prompt=$_a
+		prompt_set=1
 	else
 		prompt="$prompt $_a"
 	fi
+	[ -n "$_a" ] && prompt_nonempty=1
 done
 
 if [ "$print_sid" -eq 1 ]; then
@@ -191,7 +242,7 @@ if [ "$print_sid" -eq 1 ]; then
 	exit 0
 fi
 
-if [ -z "$prompt" ]; then
+if [ "$prompt_set" -eq 0 ] || [ "$prompt_nonempty" -eq 0 ]; then
 	printf 'pi-shell: error: no prompt given\n\n' >&2
 	usage >&2
 	exit 2
@@ -229,9 +280,29 @@ sid=$(compute_session_id)
 _state_dir="${PI_SHELL_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/pi-shell}"
 ensure_state_dir
 
-# Honor a pre-set session name (e.g. exported by the zsh integration).
+# Honor a pre-set session name (e.g. exported by the zsh integration),
+# using exactly the same sanitization as -n/--name.
 if [ -z "$name" ] && [ -n "${PI_SHELL_SESSION_NAME:-}" ]; then
-	name=$PI_SHELL_SESSION_NAME
+	_sname=$(sanitize "$PI_SHELL_SESSION_NAME")
+	if [ -n "$_sname" ]; then
+		name="pi-${_sname}"
+	else
+		warn "invalid PI_SHELL_SESSION_NAME; ignoring it"
+	fi
+fi
+
+# Model for this invocation: -m/--model wins over PI_SHELL_MODEL.
+# PI_SHELL_MODEL only affects @pi invocations — plain pi sessions keep their
+# configured default model (settings.json defaultModel/defaultProvider).
+if [ -z "$model" ] && [ -n "${PI_SHELL_MODEL:-}" ]; then
+	case $PI_SHELL_MODEL in
+	'' | -* | *[!A-Za-z0-9._/:@-]*)
+		warn "invalid PI_SHELL_MODEL; ignoring it"
+		;;
+	*)
+		model=$PI_SHELL_MODEL
+		;;
+	esac
 fi
 
 # Contract env, shell -> pi.
@@ -242,10 +313,11 @@ PI_SHELL_STATE_DIR=$_state_dir
 # BSD `tty` prints "not a tty" on stdout when there is no terminal; only
 # accept a real /dev/... path.
 _tty_out=$(tty 2>/dev/null || true)
-case "$_tty_out" in
-/dev/*) PI_SHELL_TTY=$_tty_out ;;
-*) PI_SHELL_TTY="" ;;
-esac
+if _tty_sane "$_tty_out"; then
+	PI_SHELL_TTY=$_tty_out
+else
+	PI_SHELL_TTY=""
+fi
 PI_SHELL_CWD=$(pwd)
 export PI_SHELL_INTEGRATION PI_SHELL_SESSION_ID PI_SHELL_SESSION_NAME
 export PI_SHELL_STATE_DIR PI_SHELL_TTY PI_SHELL_CWD
@@ -260,6 +332,9 @@ else
 fi
 if [ -n "$name" ]; then
 	set -- "$@" --name "$name"
+fi
+if [ -n "$model" ]; then
+	set -- "$@" --model "$model"
 fi
 if [ "${PI_SHELL_CONTEXT:-0}" = "1" ]; then
 	set -- "$@" --pi-shell-context

@@ -63,11 +63,25 @@ ts_sandbox() {
 		printf 'fatal: mktemp failed\n' >&2
 		exit 1
 	}
+	# Isolate every pi/zsh state location, including managed-install and
+	# ambient PI-session overrides. Nothing in a suite may need the real HOME.
+	unset PI_SESSION_ID PI_MODEL PI_PROVIDER PI_REASONING_LEVEL
+	unset PI_SHELL_LOADED PI_SHELL__BIN PI_SHELL_SESSION_ID PI_SHELL_SESSION_NAME
+	unset PI_SHELL_HISTORY_ENABLED PI_SHELL_HISTORY_MAX_ENTRIES PI_SHELL_REDACT_REGEX
+	unset PI_SHELL_CONTEXT PI_SHELL_PI_BIN PI_SHELL_SHELL_PID PI_SHELL_HOME PI_SHELL_INTEGRATION
 	export HOME="$SANDBOX/home"
 	export ZDOTDIR="$SANDBOX/zdot"
 	export XDG_STATE_HOME="$SANDBOX/state"
+	export XDG_CONFIG_HOME="$SANDBOX/config"
+	export XDG_CACHE_HOME="$SANDBOX/cache"
+	export XDG_DATA_HOME="$SANDBOX/data"
+	export PI_CODING_AGENT_DIR="$SANDBOX/agent"
+	export PI_CODING_AGENT_SESSION_DIR="$SANDBOX/sessions"
+	export PI_MANAGED_INSTALL_ROOT="$SANDBOX/managed-install"
 	export PI_SHELL_STATE_DIR="$SANDBOX/state/pi-shell"
-	mkdir -p "$HOME" "$ZDOTDIR" "$XDG_STATE_HOME"
+	mkdir -p "$HOME" "$ZDOTDIR" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" \
+		"$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$PI_CODING_AGENT_DIR" \
+		"$PI_CODING_AGENT_SESSION_DIR" "$PI_MANAGED_INSTALL_ROOT"
 }
 
 ts_cleanup() {

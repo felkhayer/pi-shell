@@ -69,6 +69,8 @@ try {
 	process.env.PI_SHELL_SESSION_ID = "with/slash";
 	check("sessionId rejects slash", sessionId() === undefined);
 	process.env.PI_SHELL_SESSION_ID = savedId;
+	// The fixture creates $SANDBOX/outside.jsonl; this must never be read.
+	check("readHistory rejects traversal", readHistory("../../outside", 10).length === 0);
 
 	// --- not integrated without env ---
 	const savedIntegration = process.env.PI_SHELL_INTEGRATION;

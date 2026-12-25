@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pi-shell test orchestrator — runs T1..T4 and aggregates exit codes.
+# pi-shell test orchestrator — runs T1..T4, T4b adversarial and aggregates exit codes.
 #
 # Usage: bash test/run.sh
 #
@@ -43,6 +43,7 @@ run_suite "T1 installer" test/test-installer.sh
 run_suite "T2 zsh integration" test/test-zsh.sh
 run_suite "T3 @pi binary" test/test-pi-bin.sh
 run_suite "T4 extension" test/test-extension.sh
+run_suite "T4b adversarial" test/test-adversarial.sh
 
 printf '\n========================================\n'
 if [ "$total_fail" -eq 0 ]; then

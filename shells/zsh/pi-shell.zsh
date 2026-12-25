@@ -55,11 +55,19 @@ _pi-shell-default-state-dir() {
 _pi-shell-state-dir() {
 	local dir
 	dir=$(_pi-shell-default-state-dir)
-	if [[ ! -d $dir ]]; then
-		( umask 077; mkdir -p "$dir/history" "$dir/sessions" ) 2>/dev/null || true
-	else
-		chmod 700 "$dir" 2>/dev/null
-		chmod 700 "$dir/history" "$dir/sessions" 2>/dev/null
+	# Never follow a state-directory symlink outside the configured root.
+	if [[ -L $dir || -L $dir/history || -L $dir/sessions ]]; then
+		return 1
+	fi
+	# Always create both children: a pre-existing state dir may be incomplete.
+	if ! ( umask 077; mkdir -p "$dir/history" "$dir/sessions" ) 2>/dev/null; then
+		return 1
+	fi
+	if [[ -L $dir || -L $dir/history || -L $dir/sessions ]]; then
+		return 1
+	fi
+	if ! chmod 700 "$dir" "$dir/history" "$dir/sessions" 2>/dev/null; then
+		return 1
 	fi
 	print -r -- "$dir"
 }
@@ -80,19 +88,28 @@ _pi-shell-bin() {
 	print -r -- "$b"
 }
 
+# Session ids are used as filenames; never trust an inherited value.
+_pi-shell-valid-session-id() {
+	[[ ${1:-} =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]
+}
+
 # Session id: ask @pi once, cache in PI_SHELL_SESSION_ID (per shell).
 _pi-shell-session-id() {
 	if [[ -n ${PI_SHELL_SESSION_ID:-} ]]; then
-		print -r -- "$PI_SHELL_SESSION_ID"
-		return 0
+		if _pi-shell-valid-session-id "$PI_SHELL_SESSION_ID"; then
+			print -r -- "$PI_SHELL_SESSION_ID"
+			return 0
+		fi
+		print -u2 "pi-shell: warning: ignoring invalid PI_SHELL_SESSION_ID"
+		unset PI_SHELL_SESSION_ID
 	fi
 	local bin id
 	if ! bin=$(_pi-shell-bin); then
 		return 1
 	fi
 	id=$("$bin" --session-id) || id=""
-	if [[ -z $id ]]; then
-		print -u2 "pi-shell: warning: could not compute a session id via @pi"
+	if [[ -z $id ]] || ! _pi-shell-valid-session-id "$id"; then
+		print -u2 "pi-shell: warning: could not compute a valid session id via @pi"
 		id="pi-$$"
 	fi
 	export PI_SHELL_SESSION_ID=$id
@@ -104,7 +121,10 @@ _pi-shell-session-id() {
 # _pi-shell-record (called from the precmd hook, i.e. the main shell) and by
 # the interactive eager init.
 _pi-shell-cache-session-id() {
-	[[ -n ${PI_SHELL_SESSION_ID:-} ]] && return 0
+	if [[ -n ${PI_SHELL_SESSION_ID:-} ]]; then
+		_pi-shell-valid-session-id "$PI_SHELL_SESSION_ID" && return 0
+		unset PI_SHELL_SESSION_ID
+	fi
 	local bin tmp id
 	bin=${commands[@pi]:-}
 	[[ -n $bin ]] || bin=$PI_SHELL_HOME/bin/@pi
@@ -112,14 +132,14 @@ _pi-shell-cache-session-id() {
 		print -u2 "pi-shell: error: @pi binary not found (searched PATH and $PI_SHELL_HOME/bin)"
 		return 1
 	fi
-	tmp=$(mktemp "${TMPDIR:-/tmp}/pi-shell-sid.XXXXXX") || return 1
+	tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/pi-shell-sid.XXXXXX") || return 1
 	if ! "$bin" --session-id >"$tmp" 2>/dev/null; then
 		rm -f "$tmp"
 		return 1
 	fi
 	id=$(<"$tmp")
 	rm -f "$tmp"
-	[[ -n $id ]] || return 1
+	_pi-shell-valid-session-id "$id" || return 1
 	export PI_SHELL_SESSION_ID=$id
 	return 0
 }
@@ -143,46 +163,79 @@ s#AIza[A-Za-z0-9_-]{8,}#[redacted]#g
 s#-----BEGIN[^-]*PRIVATE KEY-----#[redacted]#g
 s#-----END[^-]*PRIVATE KEY-----#[redacted]#g
 s#://[^/:@[:space:]]*:[^/@[:space:]]*@#://[redacted]@#g
-s#[Aa]uthorization:[[:space:]]*[Bb]earer[[:space:]]*[^[:space:]]*#Authorization: Bearer [redacted]#g
-s#(^|[^A-Za-z0-9])(password|token|secret|api[_-]?key|passwd|pwd)([=[:space:]])[^[:space:]]*#\1\2\3[redacted]#g
-s#(^|[^A-Za-z0-9])-p[^[:space:]-][^[:space:]]*#\1-p[redacted]#g
-s#sshpass([[:space:]])-p([[:space:]]*)[^[:space:]]*#sshpass\1-p\2[redacted]#g
+s#[Aa]uthorization:[[:space:]]*[Bb]earer[[:space:]]*"([^"\\]|\\.)*"#Authorization: Bearer [redacted]#g
+s#[Aa]uthorization:[[:space:]]*[Bb]earer[[:space:]]*'[^']*'#Authorization: Bearer [redacted]#g
+s#[Aa]uthorization:[[:space:]]*[Bb]earer[[:space:]]*[^[:space:];&|]+#Authorization: Bearer [redacted]#g
+s#(^|[^A-Za-z0-9])(password|token|secret|api[_-]?key|passwd|pwd)([=[:space:]])"([^"\\]|\\.)*"#\1\2\3[redacted]#g
+s#(^|[^A-Za-z0-9])(password|token|secret|api[_-]?key|passwd|pwd)([=[:space:]])'[^']*'#\1\2\3[redacted]#g
+s#(^|[^A-Za-z0-9])(password|token|secret|api[_-]?key|passwd|pwd)([=[:space:]])[^[:space:];&|]+#\1\2\3[redacted]#g
+s#sshpass([[:space:]])-p([[:space:]]*)"([^"\\]|\\.)*"#sshpass\1-p\2[redacted]#g
+s#sshpass([[:space:]])-p([[:space:]]*)'[^']*'#sshpass\1-p\2[redacted]#g
+s#(^|[^A-Za-z0-9-])-p"([^"\\]|\\.)*"#\1-p[redacted]#g
+s#(^|[^A-Za-z0-9-])-p'[^']*'#\1-p[redacted]#g
+s#(^|[^A-Za-z0-9-])-p[^[:space:];&|-][^[:space:];&|]*#\1-p[redacted]#g
+s#sshpass([[:space:]])-p([[:space:]]*)[^[:space:];&|]+#sshpass\1-p\2[redacted]#g
 EOF
 }
 
 # Reads stdin, writes redacted stdout. Fails CLOSED (exit 1) if sed breaks,
 # so a broken rule never leaks an unredacted command into history.
 _pi-shell-redact() {
-	local rules_file
-	rules_file=$(mktemp "${TMPDIR:-/tmp}/pi-shell-rules.XXXXXX") || return 1
-	_pi-shell-redact-rules >"$rules_file"
+	local rules_file output_file result
+	rules_file=$(umask 077; mktemp "${TMPDIR:-/tmp}/pi-shell-rules.XXXXXX") || return 1
+	output_file=$(umask 077; mktemp "${TMPDIR:-/tmp}/pi-shell-redacted.XXXXXX") || {
+		rm -f "$rules_file"
+		return 1
+	}
+	_pi-shell-redact-rules >"$rules_file" || {
+		rm -f "$rules_file" "$output_file"
+		return 1
+	}
 
 	if [[ -n ${PI_SHELL_REDACT_REGEX:-} ]]; then
-		# User-added ERE rule ('/' delimiter; document: no '/' inside).
-		if printf 'x' | sed -E "s/${PI_SHELL_REDACT_REGEX}/[redacted]/g" >/dev/null 2>&1; then
-			print -r -- "s/${PI_SHELL_REDACT_REGEX}/[redacted]/g" >>"$rules_file"
-		else
+		# The expression is interpolated into a sed program. Reject '/'
+		# and line breaks so it can never terminate the substitution and
+		# append sed commands (e.g. e/w), even accidentally.
+		case $PI_SHELL_REDACT_REGEX in
+		*/* | *$'\n'* | *$'\r'*)
 			print -u2 "pi-shell: warning: invalid PI_SHELL_REDACT_REGEX (ignored)"
-		fi
+			;;
+		*)
+			if printf 'x' | sed -E "s/${PI_SHELL_REDACT_REGEX}/[redacted]/g" >/dev/null 2>&1; then
+				print -r -- "s/${PI_SHELL_REDACT_REGEX}/[redacted]/g" >>"$rules_file" || {
+					rm -f "$rules_file" "$output_file"
+					return 1
+				}
+			else
+				print -u2 "pi-shell: warning: invalid PI_SHELL_REDACT_REGEX (ignored)"
+			fi
+			;;
+		esac
 	fi
 
 	# Compile-check the whole rule set; drop the user rule if it breaks it.
 	if ! sed -E -f "$rules_file" </dev/null >/dev/null 2>&1; then
-		_pi-shell-redact-rules >"$rules_file"
+		_pi-shell-redact-rules >"$rules_file" || {
+			rm -f "$rules_file" "$output_file"
+			return 1
+		}
 		print -u2 "pi-shell: warning: redaction rules failed to compile; using built-ins only"
 		if ! sed -E -f "$rules_file" </dev/null >/dev/null 2>&1; then
-			rm -f "$rules_file"
+			rm -f "$rules_file" "$output_file"
 			return 1
 		fi
 	fi
 
-	local result
-	if result=$(sed -E -f "$rules_file" 2>/dev/null); then
-		rm -f "$rules_file"
-		print -r -- "$result"
+	# Command substitution strips trailing newlines. Keep a sentinel after
+	# sed's output so the caller can recover the exact command bytes.
+	if sed -E -f "$rules_file" >"$output_file" 2>/dev/null; then
+		result=$(cat "$output_file"; printf '\037')
+		rm -f "$rules_file" "$output_file"
+		result=${result%?}
+		printf '%s' "$result"
 		return 0
 	fi
-	rm -f "$rules_file"
+	rm -f "$rules_file" "$output_file"
 	return 1
 }
 
@@ -235,7 +288,7 @@ _pi-shell-json-unescape() {
 			out+=$ch
 		fi
 	done
-	print -r -- "$out"
+	printf '%s' "$out"
 }
 
 # ------------------------------------------------------------------- record --
@@ -257,29 +310,37 @@ _pi-shell-record-broken() {
 #   _pi-shell-write-history <file> <ts> <esc_cwd> <rc> <esc_cmd>
 # Keeps at most PI_SHELL_HISTORY_MAX_ENTRIES (default 2000) via tail -n.
 # Returns 0 on success, 1 if the append failed.
-_pi-shell-write-history() {
+_pi-shell-write-history() (
+	# The subshell contains the umask change and unique temporary files.
+	umask 077
 	local file=$1 ts=$2 esc_cwd=$3 rc=$4 esc_cmd=$5
 	local tmp max n
 
+	[[ ! -L $file ]] || return 1
 	printf '{"ts":"%s","cwd":"%s","exit":%s,"cmd":"%s"}\n' \
 		"$ts" "$esc_cwd" "$rc" "$esc_cmd" >>"$file" || return 1
-	chmod 600 "$file" 2>/dev/null
+	chmod 600 "$file" 2>/dev/null || return 1
 
 	# Retention purge: keep at most PI_SHELL_HISTORY_MAX_ENTRIES (default 2000).
 	max=${PI_SHELL_HISTORY_MAX_ENTRIES:-2000}
+	case $max in
+	'' | *[!0-9]*) max=2000 ;;
+	esac
+	# Force decimal interpretation (08/09 are not octal mistakes here).
+	max=$((10#$max))
 	n=$(wc -l <"$file" 2>/dev/null)
 	n=${n//[^0-9]/}
 	if [[ -n $n ]] && (( n > max )); then
-		tmp="$file.tmp.$$"
+		tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
 		if tail -n "$max" "$file" >"$tmp" 2>/dev/null; then
-			chmod 600 "$tmp" 2>/dev/null
-			mv "$tmp" "$file"
+			chmod 600 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+			mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 		else
 			rm -f "$tmp"
 		fi
 	fi
 	return 0
-}
+)
 
 # Append one history entry. Usage: _pi-shell-record <exit-code> <command>
 # No-op unless PI_SHELL_HISTORY_ENABLED=1. Pure-ish: no prompts, no pi calls.
@@ -308,12 +369,25 @@ _pi-shell-record() {
 		_pi-shell-record-broken "no session id"
 		return 1
 	fi
+	if ! _pi-shell-valid-session-id "$sid"; then
+		_pi-shell-record-broken "invalid session id"
+		return 1
+	fi
 
-	local redacted
-	if ! redacted=$(printf '%s' "$cmd" | _pi-shell-redact); then
+	local redacted redacted_file
+	redacted_file=$(umask 077; mktemp "${TMPDIR:-/tmp}/pi-shell-record.XXXXXX") || {
+		print -u2 "pi-shell: warning: redaction failed; command not recorded"
+		return 1
+	}
+	if ! printf '%s' "$cmd" | _pi-shell-redact >"$redacted_file"; then
+		rm -f "$redacted_file"
 		print -u2 "pi-shell: warning: redaction failed; command not recorded"
 		return 1
 	fi
+	# Preserve trailing newlines through this command substitution too.
+	redacted=$(cat "$redacted_file"; printf '\037')
+	rm -f "$redacted_file"
+	redacted=${redacted%?}
 	if ! esc_cmd=$(_pi-shell-json-escape "$redacted"); then
 		print -u2 "pi-shell: warning: redaction failed; command not recorded"
 		return 1
@@ -330,7 +404,14 @@ _pi-shell-record() {
 
 	# Session metadata, atomic tmp+mv.
 	local sfile="$dir/sessions/$sid.json"
-	tmp="$sfile.tmp.$$"
+	if [[ -L $sfile ]]; then
+		_pi-shell-record-broken "refusing to replace a symlinked session file"
+		return 1
+	fi
+	tmp=$(umask 077; mktemp "$sfile.tmp.XXXXXX") || {
+		_pi-shell-record-broken "cannot create session metadata temp file"
+		return 1
+	}
 	local esc_sid esc_name esc_tty tty_now
 	esc_sid=$(_pi-shell-json-escape "$sid")
 	esc_name=$(_pi-shell-json-escape "${PI_SHELL_SESSION_NAME:-}")
@@ -341,12 +422,12 @@ _pi-shell-record() {
 	*) tty_now="" ;;
 	esac
 	esc_tty=$(_pi-shell-json-escape "$tty_now")
-	if ! printf '{"id":"%s","name":"%s","tty":"%s","cwd":"%s","updated":"%s"}\n' \
-		"$esc_sid" "$esc_name" "$esc_tty" "$esc_cwd" "$ts" >"$tmp"; then
+	if ! ( umask 077; printf '{"id":"%s","name":"%s","tty":"%s","cwd":"%s","updated":"%s"}\n' \
+		"$esc_sid" "$esc_name" "$esc_tty" "$esc_cwd" "$ts" >"$tmp" ); then
 		rm -f "$tmp"
 		return 1
 	fi
-	chmod 600 "$tmp" 2>/dev/null
+	chmod 600 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
 	mv "$tmp" "$sfile" || { rm -f "$tmp"; return 1; }
 	return 0
 }
@@ -391,7 +472,7 @@ pi-shell — terminal integration for pi
 
 Usage: pi-shell <subcommand>
 
-  ask <prompt...>          Ask pi (delegates to @pi; supports -n NAME, --fresh)
+  ask <prompt...>          Ask pi (delegates to @pi; supports -n NAME, -m MODEL, --fresh)
   history on|off|status    Opt-in redacted command history (on shows a warning)
   context [n] [--all]      Last n redacted commands of this session (cwd-filtered)
   status                   Session id, tty, history state, counts, state dir
@@ -428,14 +509,16 @@ _pi-shell-context() {
 
 	# Compare stored (escaped) cwd against the escaped current cwd: no
 	# unescaping needed for the filter.
-	local esc_pwd line
+	local esc_pwd line json_re
+	# JSON strings may contain escaped quotes/backslashes; do not stop at \".
+	json_re='^[{]"ts":"(([^"\\]|\\.)*)","cwd":"(([^"\\]|\\.)*)","exit":([0-9]+),"cmd":"(.*)"[}]$'
 	esc_pwd=$(_pi-shell-json-escape "$PWD")
 	local -a kept=()
 	while IFS= read -r line; do
 		[[ -n $line ]] || continue
-		if [[ $line =~ '^[{]"ts":"([^"]*)","cwd":"([^"]*)","exit":([0-9]+),"cmd":"(.*)"[}]$' ]]; then
-			if (( all == 1 )) || [[ ${match[2]} == "$esc_pwd" ]]; then
-				kept+=("${match[1]}"$'\t'"${match[3]}"$'\t'"${match[4]}")
+		if [[ $line =~ $json_re ]]; then
+			if (( all == 1 )) || [[ ${match[3]} == "$esc_pwd" ]]; then
+				kept+=("${match[1]}"$'\t'"${match[5]}"$'\t'"${match[6]}")
 			fi
 		fi
 	done <"$file"
@@ -443,12 +526,14 @@ _pi-shell-context() {
 	local total=${#kept[@]} from=1 i
 	# zsh arrays are 1-based: keep the last n entries.
 	(( total > n )) && from=$(( total - n + 1 ))
-	local shown=0 ts rc cmd
+	local shown=0 ts rc cmd display_cmd
 	# NOTE: declare locals once — re-running `local name` inside a loop would
 	# echo stale values on zsh 5.9.
 	for (( i = from; i <= total; i++ )); do
 		IFS=$'\t' read -r ts rc cmd <<<"${kept[i]}"
-		print -r -- "$ts  exit=$rc  $(_pi-shell-json-unescape "$cmd")"
+		display_cmd=$(_pi-shell-json-unescape "$cmd"; printf '\037')
+		display_cmd=${display_cmd%?}
+		print -r -- "$ts  exit=$rc  $display_cmd"
 		(( shown++ ))
 	done
 	if (( shown == 0 )); then
@@ -501,15 +586,33 @@ _pi-shell-forget() {
 			;;
 		esac
 	done
-	local dir
+	local dir canonical_dir protected repo_abs home_abs
 	dir=$(_pi-shell-default-state-dir)
 	if (( all )); then
-		# Safety guard: never rm -rf a shallow/relative path (hostile or
-		# typo'd PI_SHELL_STATE_DIR). Require absolute depth >= 2.
-		if [[ $dir != /*/* ]]; then
-			print -u2 "pi-shell: refusing to delete shallow/relative path: $dir"
+		# Reject relative/shallow paths, root aliases, and paths which would
+		# remove the repo, HOME, .zshrc, or the pi configuration tree.
+		canonical_dir=${dir:A}
+		protected=0
+		[[ $canonical_dir == / ]] && protected=1
+		if [[ -n ${PI_SHELL_HOME:-} ]]; then
+			repo_abs=${PI_SHELL_HOME:A}
+			if [[ $canonical_dir == $repo_abs || $repo_abs == "$canonical_dir"/* ]]; then
+				protected=1
+			fi
+		fi
+		if [[ -n ${HOME:-} ]]; then
+			home_abs=${HOME:A}
+			if [[ $canonical_dir == $home_abs || $home_abs == "$canonical_dir"/* ||
+				$canonical_dir == "$home_abs/.zshrc" || $canonical_dir == "$home_abs/.pi" ||
+				$canonical_dir == "$home_abs/.pi/"* ]]; then
+				protected=1
+			fi
+		fi
+		if [[ $dir != /*/* || $canonical_dir != /*/* || $protected -eq 1 ]]; then
+			print -u2 "pi-shell: refusing to delete unsafe path: $dir"
 			return 1
 		fi
+		dir=$canonical_dir
 		if [[ -d $dir ]]; then
 			rm -rf -- "$dir" && print -r -- "pi-shell: removed $dir"
 		else

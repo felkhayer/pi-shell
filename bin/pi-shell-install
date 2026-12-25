@@ -15,6 +15,8 @@ set -u
 PI_SHELL_INSTALL_VERSION="0.1.0"
 MARK_BEGIN="# >>> pi-shell >>>"
 MARK_END="# <<< pi-shell <<<"
+ORIGINAL_NO_NL_MARK="# pi-shell-original-final-newline: no"
+ORIGINAL_FILE_ABSENT_MARK="# pi-shell-original-file: absent"
 
 usage() {
 	cat <<'EOF'
@@ -39,7 +41,10 @@ die() {
 # Resolve the repo root from this script's location (bin/..), or PI_SHELL_HOME.
 resolve_repo() {
 	if [ -n "${PI_SHELL_HOME:-}" ]; then
-		repo=$PI_SHELL_HOME
+		if [ "$(printf '%s' "$PI_SHELL_HOME" | wc -l)" -ne 0 ]; then
+			die "PI_SHELL_HOME contains a newline"
+		fi
+		repo=$(CDPATH= cd -- "$PI_SHELL_HOME" 2>/dev/null && pwd -P) || die "cannot resolve PI_SHELL_HOME: $PI_SHELL_HOME"
 		return 0
 	fi
 	case $0 in
@@ -49,48 +54,162 @@ resolve_repo() {
 		;;
 	esac
 	[ -n "$self_dir" ] || die "cannot resolve script directory; set PI_SHELL_HOME"
-	repo=$(CDPATH= cd -- "$self_dir/.." 2>/dev/null && pwd) || die "cannot resolve repo root from $self_dir"
+	repo=$(CDPATH= cd -- "$self_dir/.." 2>/dev/null && pwd -P) || die "cannot resolve repo root from $self_dir"
 }
 
 block_content() {
-	cat <<EOF
-$MARK_BEGIN
-# pi-shell $PI_SHELL_INSTALL_VERSION — managed block; edit via pi-shell-install only.
-export PATH="$repo/bin:\$PATH"
-[ -f "$repo/shells/zsh/pi-shell.zsh" ] && . "$repo/shells/zsh/pi-shell.zsh"
-$MARK_END
-EOF
+	_bc_repo_escaped=$(printf '%s' "$repo" | sed 's/["\\$`]/\\&/g')
+	{
+		printf '%s\n' "$MARK_BEGIN"
+		printf '# pi-shell %s — managed block; edit via pi-shell-install only.\n' "$PI_SHELL_INSTALL_VERSION"
+		if [ "${ORIGINAL_NO_NL:-0}" = 1 ]; then
+			printf '%s\n' "$ORIGINAL_NO_NL_MARK"
+		fi
+		if [ "${ORIGINAL_FILE_ABSENT:-0}" = 1 ]; then
+			printf '%s\n' "$ORIGINAL_FILE_ABSENT_MARK"
+		fi
+		case $repo in
+		*'!'*)
+			# A backslash does not quote ! inside zsh double quotes. Use
+			# single quotes for this uncommon path, escaping embedded quotes.
+			_bc_repo_single=$(printf '%s' "$repo" | sed "s/'/'\\\\''/g")
+			printf '%s\n' "export PATH='$_bc_repo_single/bin':\"\$PATH\""
+			printf '%s\n' "[ -f '$_bc_repo_single/shells/zsh/pi-shell.zsh' ] && . '$_bc_repo_single/shells/zsh/pi-shell.zsh'"
+			;;
+		*)
+			printf 'export PATH="%s/bin:$PATH"\n' "$_bc_repo_escaped"
+			printf '[ -f "%s/shells/zsh/pi-shell.zsh" ] && . "%s/shells/zsh/pi-shell.zsh"\n' \
+				"$_bc_repo_escaped" "$_bc_repo_escaped"
+			;;
+		esac
+		printf '%s\n' "$MARK_END"
+	}
 }
 
 target_zshrc() {
 	dir=${ZDOTDIR:-${HOME:-}}
 	[ -n "$dir" ] || die "neither ZDOTDIR nor HOME is set"
-	mkdir -p -- "$dir" 2>/dev/null || true
 	target=$dir/.zshrc
 }
 
-# Strip an existing managed block from $1 (the file), write result to $2.
+# Strip managed blocks from $1 into $2 without normalizing newlines.
+# Malformed, nested, stray, or unclosed markers are rejected so the caller can
+# leave the original file untouched. Multiple well-formed blocks are removed.
+# The metadata written by block_content lets uninstall undo the newline
+# inserted before a block appended to a file
+# which originally lacked its final newline.
 strip_block() {
-	awk -v b="$MARK_BEGIN" -v e="$MARK_END" '
-		$0 == b { inblk = 1; next }
-		$0 == e { inblk = 0; next }
-		!inblk { print }
-	' "$1" >"$2"
+	_ps_inblk=0 _ps_seen=0 _ps_closed=0 _ps_outside_after=0
+	_ps_pending_set=0 _ps_original_no_nl=0 _ps_original_file_absent=0
+	_ps_has_user_content=0 _ps_input_any=0 _ps_input_last_nl=1
+	: >"$2" || return 1
+	while :; do
+		_ps_line=
+		if IFS= read -r _ps_line; then
+			_ps_had_nl=1
+		else
+			[ -n "$_ps_line" ] || break
+			_ps_had_nl=0
+		fi
+		_ps_input_any=1
+		_ps_input_last_nl=$_ps_had_nl
+
+		if [ "$_ps_inblk" -eq 1 ]; then
+			if [ "$_ps_line" = "$MARK_BEGIN" ]; then
+				return 1
+			fi
+			if [ "$_ps_line" = "$MARK_END" ]; then
+				_ps_inblk=0
+				_ps_closed=1
+			fi
+			[ "$_ps_line" = "$ORIGINAL_NO_NL_MARK" ] && _ps_original_no_nl=1
+			[ "$_ps_line" = "$ORIGINAL_FILE_ABSENT_MARK" ] && _ps_original_file_absent=1
+			continue
+		fi
+		if [ "$_ps_line" = "$MARK_END" ]; then
+			return 1
+		fi
+		if [ "$_ps_line" = "$MARK_BEGIN" ]; then
+			_ps_seen=1
+			_ps_inblk=1
+			continue
+		fi
+
+		# This is user content outside the managed block.
+		_ps_has_user_content=1
+		[ "$_ps_closed" -eq 0 ] || _ps_outside_after=1
+		if [ "$_ps_pending_set" -eq 1 ]; then
+			printf '%s' "$_ps_pending" >>"$2" || return 1
+			if [ "$_ps_pending_nl" -eq 1 ]; then
+				printf '\n' >>"$2" || return 1
+			fi
+			_ps_pending_set=0
+		fi
+		_ps_pending=$_ps_line
+		_ps_pending_nl=$_ps_had_nl
+		_ps_pending_set=1
+	done <"$1"
+	[ "$_ps_inblk" -eq 0 ] || return 1
+
+	if [ "$_ps_pending_set" -eq 1 ]; then
+		printf '%s' "$_ps_pending" >>"$2" || return 1
+		if [ "$_ps_pending_nl" -eq 1 ]; then
+			# If the block was appended at EOF to a no-newline original,
+			# remove only the newline inserted at that boundary.
+			if [ "$_ps_closed" -eq 1 ] && [ "$_ps_outside_after" -eq 0 ] && [ "$_ps_original_no_nl" -eq 1 ]; then
+				:
+			else
+				printf '\n' >>"$2" || return 1
+			fi
+		fi
+	fi
+	STRIP_FOUND_BLOCK=$_ps_seen
+	STRIP_ORIGINAL_NO_NL=$_ps_original_no_nl
+	STRIP_ORIGINAL_FILE_ABSENT=$_ps_original_file_absent
+	STRIP_HAS_USER_CONTENT=$_ps_has_user_content
+	if [ "$_ps_input_any" -eq 1 ] && [ "$_ps_input_last_nl" -eq 0 ]; then
+		STRIP_INPUT_NO_NL=1
+	else
+		STRIP_INPUT_NO_NL=0
+	fi
+	return 0
 }
 
 do_install() {
 	target_zshrc
+	mkdir -p -- "$dir" 2>/dev/null || die "cannot create $dir"
 	if ! command -v pi >/dev/null 2>&1; then
 		printf 'pi-shell-install: warning: pi not found on PATH; install pi for the integration to work.\n' >&2
 	fi
 	tmp=$(mktemp "${target}.XXXXXX") || die "cannot create temp file next to $target"
+	original_no_nl=0
+	original_file_absent=0
 	if [ -f "$target" ]; then
 		cp -p -- "$target" "$tmp" 2>/dev/null || true
-		strip_block "$target" "$tmp" || { rm -f "$tmp"; die "failed to rewrite $target"; }
+		if ! strip_block "$target" "$tmp"; then
+			rm -f "$tmp"
+			die "corrupted pi-shell markers in $target; original left unchanged"
+		fi
+		if [ "$STRIP_FOUND_BLOCK" -eq 1 ]; then
+			original_no_nl=$STRIP_ORIGINAL_NO_NL
+			original_file_absent=$STRIP_ORIGINAL_FILE_ABSENT
+		else
+			original_no_nl=$STRIP_INPUT_NO_NL
+		fi
 	else
 		: >"$tmp"
+		original_file_absent=1
 	fi
-	block_content >>"$tmp"
+	# The begin marker must be on its own line, even after a no-newline file.
+	if [ -s "$tmp" ]; then
+		_last_hex=$(tail -c 1 "$tmp" | od -An -t x1 | tr -d '[:space:]')
+		if [ "$_last_hex" != 0a ]; then
+			printf '\n' >>"$tmp" || { rm -f "$tmp"; die "failed to write $tmp"; }
+		fi
+	fi
+	ORIGINAL_NO_NL=$original_no_nl
+	ORIGINAL_FILE_ABSENT=$original_file_absent
+	block_content >>"$tmp" || { rm -f "$tmp"; die "failed to write $tmp"; }
 	mv -- "$tmp" "$target" || { rm -f "$tmp"; die "failed to move temp file into place"; }
 	printf 'pi-shell-install: installed block in %s\n' "$target"
 	printf 'pi-shell-install: open a new shell (or: exec zsh) to activate.\n'
@@ -102,12 +221,21 @@ do_uninstall() {
 		printf 'pi-shell-install: nothing to do (%s does not exist)\n' "$target"
 		return 0
 	fi
-	if ! grep -qF "$MARK_BEGIN" "$target"; then
+	if ! grep -qFx "$MARK_BEGIN" "$target"; then
 		printf 'pi-shell-install: pi-shell block not found in %s\n' "$target"
 		return 0
 	fi
 	tmp=$(mktemp "${target}.XXXXXX") || die "cannot create temp file next to $target"
-	strip_block "$target" "$tmp" || { rm -f "$tmp"; die "failed to rewrite $target"; }
+	if ! strip_block "$target" "$tmp"; then
+		rm -f "$tmp"
+		die "corrupted pi-shell markers in $target; original left unchanged"
+	fi
+	if [ "$STRIP_ORIGINAL_FILE_ABSENT" -eq 1 ] && [ "$STRIP_HAS_USER_CONTENT" -eq 0 ]; then
+		rm -f -- "$target" || { rm -f "$tmp"; die "failed to remove $target"; }
+		rm -f "$tmp"
+		printf 'pi-shell-install: removed pi-shell block from %s\n' "$target"
+		return 0
+	fi
 	mv -- "$tmp" "$target" || { rm -f "$tmp"; die "failed to move temp file into place"; }
 	printf 'pi-shell-install: removed pi-shell block from %s\n' "$target"
 }
@@ -115,8 +243,8 @@ do_uninstall() {
 do_status() {
 	target_zshrc
 	printf 'pi-shell-install %s\n' "$PI_SHELL_INSTALL_VERSION"
-	if [ -f "$target" ] && grep -qF "$MARK_BEGIN" "$target"; then
-		ver=$(grep -A1 -F "$MARK_BEGIN" "$target" | grep -oE 'pi-shell [0-9][0-9.]*' | head -1)
+	if [ -f "$target" ] && grep -qFx "$MARK_BEGIN" "$target"; then
+		ver=$(grep -A1 -Fx "$MARK_BEGIN" "$target" | grep -oE 'pi-shell [0-9][0-9.]*' | head -1)
 		printf 'block: installed in %s (%s)\n' "$target" "${ver:-unknown version}"
 	else
 		printf 'block: not installed (target: %s)\n' "$target"
@@ -128,12 +256,16 @@ resolve_repo
 case ${1:-help} in
 install)
 	if [ "${2:-}" = "--print" ]; then
+		ORIGINAL_NO_NL=0
+		ORIGINAL_FILE_ABSENT=0
 		block_content
 	else
 		do_install
 	fi
 	;;
 --print)
+	ORIGINAL_NO_NL=0
+	ORIGINAL_FILE_ABSENT=0
 	block_content
 	;;
 uninstall)

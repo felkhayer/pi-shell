@@ -80,9 +80,11 @@ le repo (les chemins du block sont absolus).
 ```sh
 @pi "explique-moi ce stacktrace"        # zsh, bash, fish… (binaire sur le PATH)
 @pi -n debug "session nommée"           # nom de session pi (stocké pi-debug)
+@pi -m local:off "question rapide"      # modèle + effort ponctuels (syntaxe pi : nom[:effort])
 @pi --fresh "question éphémère"         # session en mémoire (--no-session)
 @pi -- -flag-comme-prompt               # `--` stoppe le parsing des options
 PI_SHELL_CONTEXT=1 @pi "avec contexte"  # injecte l'historique shell (extension requise)
+PI_SHELL_MODEL=local:off @pi "…"        # modèle par défaut de TOUTES les invocations @pi
 @pi --session-id                        # imprime l'id de session calculé, sans appeler pi
 ```
 
@@ -94,11 +96,30 @@ PI_SHELL_CONTEXT=1 @pi "avec contexte"  # injecte l'historique shell (extension 
   la continuité vient de l'id, pas d'un démon. `--fresh` en échappatoire si la
   compaction d'une longue session vous coûte trop.
 
+### Modèle/effort par invocation — cas « modèle local rapide »
+
+`-m MODÈLE[:effort]` (ou `PI_SHELL_MODEL`, lu **uniquement** par `@pi`) choisit le
+modèle de la requête shell, avec la syntaxe native de pi (`nom`, `provider/nom`,
+suffixe d'effort `:off|:minimal|…|:max`) :
+
+```sh
+# Dans ~/.zshrc (ou le bloc pi-shell) : réponses immédiates, zéro dépendance cloud
+export PI_SHELL_MODEL=local:off
+@pi "quel est le port du serveur ?"   # → modèle local `local`, effort off
+pi                                     # → inchangé : votre defaultModel cloud
+```
+
+`PI_SHELL_MODEL` est une variable du wrapper, pas de pi : une session `pi`
+interactive (ou tout autre processus) l'ignore et garde `defaultModel` /
+`defaultProvider` des settings. `-m` prime sur `PI_SHELL_MODEL`. La valeur est
+validée (pas d'espace, ne commence pas par `-`) ; une `PI_SHELL_MODEL` invalide
+est ignorée avec un warning, une `-m` invalide sort en erreur (2).
+
 ### `pi-shell` — dispatcher (pur zsh, hors-ligne sauf `ask`)
 
 | Sous-commande | Effet |
 |---|---|
-| `ask <prompt…>` | Délègue à `@pi` (flags acceptés : `-n NOM`, `--fresh`, `--`) |
+| `ask <prompt…>` | Délègue à `@pi` (flags acceptés : `-n NOM`, `-m MODÈLE`, `--fresh`, `--`) |
 | `history on\|off\|status` | Capture opt-in ; `on` affiche un warning **avant** activation |
 | `context [n] [--all]` | n dernières commandes redacted (défaut 10), filtrées par cwd courant |
 | `status` | Session id, tty, name, cwd, history on/off, nb commandes, state dir |
@@ -127,14 +148,15 @@ L'id de session vaut `san(tty)-<pid du shell>-<boot-salt 8>` (ex.
 |---|---|---|
 | `PI_SHELL_PI_BIN` | shell → `@pi` | Binaire pi à utiliser (défaut : `pi` du PATH) |
 | `PI_SHELL_CONTEXT` | shell → `@pi` | `1` → ajoute `--pi-shell-context` (extension requise) |
+| `PI_SHELL_MODEL` | shell → `@pi` | Modèle par défaut des invocations `@pi` (syntaxe pi : `nom`, `provider/nom[:effort]`, ex. `local:off`) ; `-m` prime ; **ignoré par `pi` hors `@pi`** |
 | `PI_SHELL_SHELL_PID` | zsh → `@pi` | `$$` du shell (exporté par le script zsh) : id stable même à travers les subshells `$()` |
 | `PI_SHELL_HOME` | les deux | Racine du repo (défaut : déduite de l'emplacement des scripts) |
 | `PI_SHELL_STATE_DIR` | les deux | State dir (défaut : `${XDG_STATE_HOME:-$HOME/.local/state}/pi-shell`) |
 | `XDG_STATE_HOME` | les deux | Base du state dir par défaut |
 | `PI_SHELL_HISTORY_ENABLED` | zsh | `1`/`0` — capture opt-in (défaut `0`) ; piloté par `pi-shell history on/off` |
 | `PI_SHELL_HISTORY_MAX_ENTRIES` | zsh | Rétention par session (défaut `2000`, purge `tail -n` à l'écriture) |
-| `PI_SHELL_REDACT_REGEX` | zsh | ERE sed **supplémentaire** de redaction (sans `/` dans le motif ; warning + ignorée si invalide) |
-| `PI_SHELL_SESSION_NAME` | zsh → `@pi` | Nom de session par défaut (sanitisé `pi-<nom>` via `-n`) |
+| `PI_SHELL_REDACT_REGEX` | zsh | ERE sed **supplémentaire** de redaction (sans `/` ni saut de ligne dans le motif ; warning + ignorée si invalide) |
+| `PI_SHELL_SESSION_NAME` | zsh → `@pi` | Nom de session par défaut ; sanitisé comme `-n` et stocké `pi-<nom>` |
 | `PI_SHELL_INTEGRATION` | `@pi` → pi | `1` — marque l'intégration active (env contrat) |
 | `PI_SHELL_SESSION_ID` | `@pi` → pi | Id de session (env contrat) |
 | `PI_SHELL_TTY` | `@pi` → pi | tty du shell (env contrat) |
@@ -230,12 +252,16 @@ bash test/run.sh
 Suites sandboxées (chaque suite crée son `mktemp -d` ; HOME/ZDOTDIR/
 `PI_SHELL_STATE_DIR` n'allent jamais au vrai environnement) :
 
+Pour T4, les credentials nécessaires sont copiées dans un agent-dir temporaire ;
+aucun appel pi ne restaure le vrai `HOME`.
+
 | Suite | Contenu |
 |---|---|
 | **T1** installer | install ×2 ⇒ 1 block, chemins absolus valides, source fonctionnel ; uninstall ⇒ zshrc identique octet pour octet ; uninstall ×2 ⇒ exit 0 ; `--print` sans effet de bord ; `status` |
 | **T2** zsh | sourcing non-interactif + double-source no-op ; `_pi-shell-json-escape` (JSON valide via node, contrôles stripés) ; `_pi-shell-redact` (chaque motif v1 masqué, pas de faux-positif grossier sur `ls -la`, regex utilisateur + regex invalide) ; `_pi-shell-record` (on/off, champs ts/cwd/exit/cmd, multiligne, quoting, purge rétention, permissions 700/600) ; `@pi --session-id` stable + sans warning sous pty, fallback à un warning sans tty ; dispatcher complet |
-| **T3** binaire `@pi` | stub `pi` journalise argv+env : contrat `--session-id <id> … -p -- "<prompt>"`, env contrat, stdin neutralisé, `-n`/`--name` sanitisé, `--fresh` ⇒ `--no-session`, `--` et prompt débutant par `-`, `@fichier` verbatim, `PI_SHELL_CONTEXT=1`, propagation du code de sortie, erreurs (pi absent, `-n` sans valeur, pas de prompt) |
-| **T4** extension | `pi -e extensions/pi-shell --help` contient `--pi-shell-context` (chargement propre) ; sonde `test/fixtures/probe.ts` sur fixture JSONL (16 checks : parse, filtre cwd, limite, corruption tolérée, garde anti-traversal) ; **smoke modèle** : `pi -e … -p --no-session` + **test d'injection déterministe** (`--pi-shell-context` + fixture → message `pi-shell/context` vérifié dans le fichier de session sandboxé via `--session-dir`) — les deux **SKIP proprement** si `pi auth check` n'est pas `ready` (gate `--model <defaultModel>`, contournable via `PI_SHELL_SMOKE_MODEL` / `PI_SHELL_SKIP_MODEL_SMOKE=1`) |
+| **T3** binaire `@pi` | stub `pi` journalise argv+env : contrat `--session-id <id> … -p -- "<prompt>"`, env contrat, stdin neutralisé, `-n`/`--name` sanitisé, `-m`/`PI_SHELL_MODEL` (flag, env, precedence, validation), `--fresh` ⇒ `--no-session`, `--` et prompt débutant par `-`, `@fichier` verbatim, `PI_SHELL_CONTEXT=1`, propagation du code de sortie, erreurs (pi absent, `-n` sans valeur, pas de prompt) |
+| **T4** extension | `pi -e extensions/pi-shell --help` contient `--pi-shell-context` (chargement propre) ; sonde `test/fixtures/probe.ts` sur fixture JSONL (17 checks : parse, filtre cwd, limite, corruption tolérée, garde anti-traversal) + probe API (10 checks) ; **smoke modèle** : `pi -e … -p --no-session` + **test d'injection déterministe** (`--pi-shell-context` + fixture → message `pi-shell/context` vérifié dans le fichier de session sandboxé via `--session-dir`) — les deux **SKIP proprement** si `pi auth check` n'est pas `ready` (gate `--model <defaultModel>`, contournable via `PI_SHELL_SMOKE_MODEL` / `PI_SHELL_SKIP_MODEL_SMOKE=1`) |
+| **T4b adversarial** | quoting et arguments vides, newlines JSONL, permissions umask 077/022, traversal session-id, simulateurs tty/boot, injection sed, installateur corrompu/multiple/ZDOTDIR/chemins avec espaces |
 | **T5** | checklist E2E manuelle ci-dessous |
 
 Le harness `zsh -f` ne déclenche ni precmd ni preexec ni zle : T2 teste donc les

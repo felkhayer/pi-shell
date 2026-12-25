@@ -143,4 +143,57 @@ else
 	ts_bad "state dir not created"
 fi
 
+# --- -m local:off => --model local:off (value adjacent, prompt still last) ---
+"$atpi" -m local:off q 2>/dev/null
+ts_contains "-m: --model flag" "$stub_log" "ARG	--model"
+ts_expect "-m: value adjacent" "ARG	local:off" "$(grep -A1 '^ARG	--model$' "$stub_log" | sed -n 2p)"
+ts_expect "-m: prompt last" "ARG	q" "$(grep '^ARG' "$stub_log" | tail -1)"
+
+# --- PI_SHELL_MODEL env applies ---
+PI_SHELL_MODEL=splash/local:high "$atpi" q 2>/dev/null
+ts_contains "PI_SHELL_MODEL applied" "$stub_log" "ARG	splash/local:high"
+
+# --- -m wins over PI_SHELL_MODEL ---
+PI_SHELL_MODEL=envmodel:off "$atpi" -m flagmodel:high q 2>/dev/null
+ts_contains "-m wins over env" "$stub_log" "ARG	flagmodel:high"
+if grep -q '^ARG	envmodel:off$' "$stub_log"; then
+	ts_bad "env model leaked despite -m"
+else
+	ts_ok "env model not used when -m given"
+fi
+
+# --- no model => no --model ---
+"$atpi" q 2>/dev/null
+if grep -q '^ARG	--model$' "$stub_log"; then
+	ts_bad "--model leaked without -m/PI_SHELL_MODEL"
+else
+	ts_ok "--model absent by default"
+fi
+
+# --- invalid -m values => exit 2, pi never called ---
+"$atpi" -m 2>"$SANDBOX/err-model-noval"
+ts_expect "-m without value exits 2" "2" "$?"
+"$atpi" -m --session-id q 2>"$SANDBOX/err-model-dash"
+ts_expect "-m dash value exits 2" "2" "$?"
+"$atpi" -m "bad model" q 2>"$SANDBOX/err-model-space"
+ts_expect "-m value with space exits 2" "2" "$?"
+
+# --- invalid PI_SHELL_MODEL => warn + ignore, invocation proceeds ---
+PI_SHELL_MODEL="-bad" "$atpi" q 2>"$SANDBOX/err-envmodel"
+ts_expect "invalid PI_SHELL_MODEL ignored (exit 0)" "0" "$?"
+ts_contains "invalid PI_SHELL_MODEL warns" "$SANDBOX/err-envmodel" "PI_SHELL_MODEL"
+if grep -q '^ARG	--model$' "$stub_log"; then
+	ts_bad "invalid env model passed to pi"
+else
+	ts_ok "invalid env model not passed to pi"
+fi
+
+# --- -h documents the model option ---
+out=$("$atpi" -h 2>/dev/null)
+if printf '%s' "$out" | grep -q -- '--model'; then
+	ts_ok "-h documents --model"
+else
+	ts_bad "-h missing --model"
+fi
+
 ts_summary "T3 @pi binary"

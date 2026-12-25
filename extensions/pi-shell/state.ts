@@ -55,7 +55,7 @@ export function readHistory(
 	limit: number,
 	cwdFilter?: string,
 ): HistoryEntry[] {
-	if (!sid || limit <= 0) return [];
+	if (!sid || !SESSION_ID_RE.test(sid) || limit <= 0) return [];
 	const file = join(stateDir(), "history", `${sid}.jsonl`);
 	let raw: string;
 	try {

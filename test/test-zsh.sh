@@ -340,8 +340,9 @@ ZSH
 zcheck record-broken-latch <<'ZSH'
 fail() { print -u2 "FAIL: $*"; exit 1 }
 source "$PI_SHELL_TEST_SCRIPT"
-export PI_SHELL_HISTORY_ENABLED=1
-export PI_SHELL_STATE_DIR=/proc/definitely-not-writable/pi-shell
+export PI_SHELL_HISTORY_ENABLED=1 PI_SHELL_SESSION_ID=broken-latch
+: >"$PI_SHELL_TEST_SANDBOX/not-a-directory"
+export PI_SHELL_STATE_DIR="$PI_SHELL_TEST_SANDBOX/not-a-directory/state"
 errfile="$PI_SHELL_TEST_SANDBOX/broken.err"
 _pi-shell-record 0 "test-cmd" 2>"$errfile" || true
 _pi-shell-record 0 "test-cmd-2" 2>>"$errfile" || true
@@ -369,16 +370,14 @@ ZSH
 zcheck redact-fail-closed <<'ZSH'
 fail() { print -u2 "FAIL: $*"; exit 1 }
 source "$PI_SHELL_TEST_SCRIPT"
-# If redaction cannot run (mktemp fails => TMPDIR unwritable), the command
+# If redaction cannot run (mktemp fails => TMPDIR not a directory), the command
 # must NOT be recorded (fail closed), never written unredacted.
-export PI_SHELL_HISTORY_ENABLED=1
-export TMPDIR=/proc/nope
-_pi-shell-session-id >/dev/null
-sid=$PI_SHELL_SESSION_ID
+export PI_SHELL_HISTORY_ENABLED=1 PI_SHELL_SESSION_ID=redaction-fail-closed
 dir=$(_pi-shell-state-dir)
-mkdir -p "$dir/history"
+: >"$PI_SHELL_TEST_SANDBOX/not-a-tmpdir"
+export TMPDIR="$PI_SHELL_TEST_SANDBOX/not-a-tmpdir"
 _pi-shell-record 0 "must-not-be-recorded" 2>/dev/null || true
-[[ ! -f "$dir/history/$sid.jsonl" ]] || fail "recorded despite redaction failure"
+[[ ! -f "$dir/history/$PI_SHELL_SESSION_ID.jsonl" ]] || fail "recorded despite redaction failure"
 ZSH
 
 zcheck ask-delegation <<'ZSH'
