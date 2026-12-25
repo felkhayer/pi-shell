@@ -352,6 +352,35 @@ pi-shell history on 2>/dev/null
 [[ -z ${PI_SHELL__RECORD_BROKEN+set} ]] || fail "latch not reset by history on"
 ZSH
 
+zcheck forget-guards <<'ZSH'
+fail() { print -u2 "FAIL: $*"; exit 1 }
+source "$PI_SHELL_TEST_SCRIPT"
+# forget --all refuses shallow/relative paths (hostile PI_SHELL_STATE_DIR)
+PI_SHELL_STATE_DIR=/tmp pi-shell forget --all 2>&1 | grep -q 'refusing' || fail "shallow path not refused"
+PI_SHELL_STATE_DIR=relative/pi pi-shell forget --all 2>&1 | grep -q 'refusing' || fail "relative path not refused"
+# ... but deep paths are deletable
+export PI_SHELL_STATE_DIR="$PI_SHELL_TEST_SANDBOX/deep/state/pi-shell"
+mkdir -p "$PI_SHELL_STATE_DIR/history"
+touch "$PI_SHELL_STATE_DIR/history/x.jsonl"
+pi-shell forget --all >/dev/null 2>&1
+[[ ! -d $PI_SHELL_STATE_DIR ]] || fail "deep state dir not removed"
+ZSH
+
+zcheck redact-fail-closed <<'ZSH'
+fail() { print -u2 "FAIL: $*"; exit 1 }
+source "$PI_SHELL_TEST_SCRIPT"
+# If redaction cannot run (mktemp fails => TMPDIR unwritable), the command
+# must NOT be recorded (fail closed), never written unredacted.
+export PI_SHELL_HISTORY_ENABLED=1
+export TMPDIR=/proc/nope
+_pi-shell-session-id >/dev/null
+sid=$PI_SHELL_SESSION_ID
+dir=$(_pi-shell-state-dir)
+mkdir -p "$dir/history"
+_pi-shell-record 0 "must-not-be-recorded" 2>/dev/null || true
+[[ ! -f "$dir/history/$sid.jsonl" ]] || fail "recorded despite redaction failure"
+ZSH
+
 zcheck ask-delegation <<'ZSH'
 fail() { print -u2 "FAIL: $*"; exit 1 }
 source "$PI_SHELL_TEST_SCRIPT"

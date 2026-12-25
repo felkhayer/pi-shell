@@ -309,7 +309,12 @@ _pi-shell-record() {
 		return 1
 	fi
 
-	if ! esc_cmd=$(_pi-shell-json-escape "$(printf '%s' "$cmd" | _pi-shell-redact)"); then
+	local redacted
+	if ! redacted=$(printf '%s' "$cmd" | _pi-shell-redact); then
+		print -u2 "pi-shell: warning: redaction failed; command not recorded"
+		return 1
+	fi
+	if ! esc_cmd=$(_pi-shell-json-escape "$redacted"); then
 		print -u2 "pi-shell: warning: redaction failed; command not recorded"
 		return 1
 	fi
@@ -499,6 +504,12 @@ _pi-shell-forget() {
 	local dir
 	dir=$(_pi-shell-default-state-dir)
 	if (( all )); then
+		# Safety guard: never rm -rf a shallow/relative path (hostile or
+		# typo'd PI_SHELL_STATE_DIR). Require absolute depth >= 2.
+		if [[ $dir != /*/* ]]; then
+			print -u2 "pi-shell: refusing to delete shallow/relative path: $dir"
+			return 1
+		fi
 		if [[ -d $dir ]]; then
 			rm -rf -- "$dir" && print -r -- "pi-shell: removed $dir"
 		else
