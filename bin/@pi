@@ -252,10 +252,12 @@ PI_SHELL_CWD=$(pwd)
 export PI_SHELL_INTEGRATION PI_SHELL_SESSION_ID PI_SHELL_SESSION_NAME
 export PI_SHELL_STATE_DIR PI_SHELL_TTY PI_SHELL_CWD
 
-# Build the final argv. --fresh drops the session id entirely (in-memory);
-# PI_SHELL_CONTEXT=1 asks the extension to inject terminal history.
+# Build the final argv. --fresh swaps the session id for --no-session
+# (in-memory); PI_SHELL_CONTEXT=1 asks the extension to inject terminal history.
 set -- "$PI_BIN"
-if [ "$fresh" -ne 1 ]; then
+if [ "$fresh" -eq 1 ]; then
+	set -- "$@" --no-session
+else
 	set -- "$@" --session-id "$sid"
 fi
 if [ -n "$name" ]; then
